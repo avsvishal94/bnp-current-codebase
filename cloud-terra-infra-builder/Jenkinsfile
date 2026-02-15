@@ -1,0 +1,42 @@
+pipeline {
+  agent any
+
+  parameters {
+    choice(name: 'ENV', choices: ['dev','stg','prod'])
+  }
+
+  stages {
+
+    stage('Init') {
+      steps {
+        sh '''
+        cd stacks/app-stack
+        terraform init \
+        -backend-config="hostname=artifactory.cib.echonet" \
+        -backend-config="organization=pbgbplprimedb-terraformbe-local-${ENV}" \
+        -backend-config="workspaces.name=${ENV}-app"
+        '''
+      }
+    }
+
+    stage('Plan') {
+      steps {
+        sh '''
+        cd stacks/app-stack
+        terraform plan -var-file=../../env-config/${ENV}.tfvars -out=tfplan
+        '''
+      }
+    }
+
+    stage('Apply') {
+      steps {
+        input message: "Approve Apply?"
+        sh '''
+        cd stacks/app-stack
+        terraform apply tfplan
+        '''
+      }
+    }
+
+  }
+}
