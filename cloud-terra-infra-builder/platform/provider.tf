@@ -1,9 +1,3 @@
-variable "ecosystem" {}
-variable "env" {}
-variable "region" {}
-variable "country" {}
-variable "owner_uid" {}
-
 provider "cibcloud" {
   ecosystem = var.ecosystem
   env       = var.env

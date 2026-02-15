@@ -1,42 +1,329 @@
+////////////////////////////////////////////////////////////////////////////////
+// cloud-terra-infra-builder — Dynamic Infrastructure Pipeline
+//
+// State path: terraform-state/<ECOSYSTEM>/<APP_NAME>/<ENV>/terraform.tfstate
+// Workspace:  <ECOSYSTEM>-<APP_NAME>-<ENV>
+//
+// Trigger modes:
+//   1. Jenkins UI     — user selects parameters manually
+//   2. API / Portal   — POST to Jenkins with JSON parameters
+//   3. Scheduled      — drift detection cron (prod only)
+////////////////////////////////////////////////////////////////////////////////
+
 pipeline {
   agent any
 
+  options {
+    timestamps()
+    ansiColor('xterm')
+    timeout(time: 60, unit: 'MINUTES')
+    disableConcurrentBuilds()
+    buildDiscarder(logRotator(numToKeepStr: '50'))
+  }
+
   parameters {
-    choice(name: 'ENV', choices: ['dev','stg','prod'])
+    // ---- Platform Parameters ----
+    string(
+      name: 'ECOSYSTEM',
+      description: 'CIB ecosystem identifier (e.g. PB-GLOBALPRIMEDB)',
+      trim: true
+    )
+    choice(
+      name: 'ENV',
+      choices: ['dev', 'stg', 'prod'],
+      description: 'Target environment'
+    )
+    string(
+      name: 'APP_NAME',
+      defaultValue: '',
+      description: 'Application name for state isolation (e.g. globalprimedb)',
+      trim: true
+    )
+    choice(
+      name: 'STACK',
+      choices: ['app-stack'],
+      description: 'Stack to deploy'
+    )
+    choice(
+      name: 'ACTION',
+      choices: ['plan', 'apply', 'destroy', 'drift-detect'],
+      description: 'Terraform action to execute'
+    )
+
+    // ---- VM Overrides (optional — leave blank for defaults) ----
+    string(name: 'VM_COUNT',          defaultValue: '', description: 'Number of VMs (blank=use config)', trim: true)
+    string(name: 'VM_CPU',            defaultValue: '', description: 'vCPUs per VM (blank=use config)', trim: true)
+    string(name: 'VM_RAM',            defaultValue: '', description: 'RAM GB per VM (blank=use config)', trim: true)
+    string(name: 'VM_DATA_DISK_SIZE', defaultValue: '', description: 'Data disk GB (blank=use config)', trim: true)
+
+    // ---- Apache Overrides ----
+    string(name: 'APACHE_COUNT',  defaultValue: '', description: 'Apache instance count (blank=use config)', trim: true)
+    string(name: 'APACHE_DOMAIN', defaultValue: '', description: 'Apache domain (blank=use config)', trim: true)
+
+    // ---- Safety ----
+    booleanParam(name: 'FORCE_DESTROY', defaultValue: false, description: 'Allow destroy in prod (requires VP approval)')
+  }
+
+  environment {
+    TF_IN_AUTOMATION     = 'true'
+    TF_INPUT             = 'false'
+    TF_BACKEND_HOSTNAME  = 'artifactory.cib.echonet'
+    TF_BACKEND_ORG_PREFIX = 'terraformbe-local'
+    STACK_DIR            = "stacks/${params.STACK}"
   }
 
   stages {
 
-    stage('Init') {
+    // ================================================================
+    // VALIDATION
+    // ================================================================
+    stage('Validate Parameters') {
       steps {
-        sh '''
-        cd stacks/app-stack
-        terraform init \
-        -backend-config="hostname=artifactory.cib.echonet" \
-        -backend-config="organization=pbgbplprimedb-terraformbe-local-${ENV}" \
-        -backend-config="workspaces.name=${ENV}-app"
-        '''
+        script {
+          if (!params.ECOSYSTEM?.trim()) {
+            error "ECOSYSTEM parameter is required."
+          }
+          if (!params.APP_NAME?.trim()) {
+            error "APP_NAME parameter is required."
+          }
+          if (params.ACTION == 'destroy' && params.ENV == 'prod' && !params.FORCE_DESTROY) {
+            error "Destroy in PROD requires FORCE_DESTROY=true and VP approval."
+          }
+          if (params.ACTION == 'destroy' && params.ENV == 'prod') {
+            echo "WARNING: PROD DESTROY requested with FORCE_DESTROY override."
+          }
+
+          // Validate ecosystem config directory exists
+          def ecosystemDir = "env-config/ecosystems/${params.ECOSYSTEM}"
+          if (!fileExists(ecosystemDir)) {
+            error "Ecosystem config not found: ${ecosystemDir}. Register ecosystem first."
+          }
+        }
       }
     }
 
-    stage('Plan') {
+    // ================================================================
+    // GENERATE TFVARS
+    // ================================================================
+    stage('Generate tfvars') {
       steps {
-        sh '''
-        cd stacks/app-stack
-        terraform plan -var-file=../../env-config/${ENV}.tfvars -out=tfplan
-        '''
+        script {
+          // Build override list from non-empty Jenkins parameters
+          def overrides = []
+          if (params.VM_COUNT?.trim())          overrides.add("vm_count=${params.VM_COUNT}")
+          if (params.VM_CPU?.trim())            overrides.add("vm_cpu=${params.VM_CPU}")
+          if (params.VM_RAM?.trim())            overrides.add("vm_ram=${params.VM_RAM}")
+          if (params.VM_DATA_DISK_SIZE?.trim()) overrides.add("vm_data_disk_size=${params.VM_DATA_DISK_SIZE}")
+          if (params.APACHE_COUNT?.trim())      overrides.add("apache_count=${params.APACHE_COUNT}")
+          if (params.APACHE_DOMAIN?.trim())     overrides.add("apache_domain=${params.APACHE_DOMAIN}")
+
+          def overrideArgs = overrides.join(' ')
+
+          sh """
+            chmod +x scripts/generate-tfvars.sh
+            ./scripts/generate-tfvars.sh \
+              '${params.ECOSYSTEM}' \
+              '${params.ENV}' \
+              '${STACK_DIR}' \
+              ${overrideArgs}
+          """
+
+          echo "=== Generated tfvars ==="
+          sh "cat ${STACK_DIR}/generated.auto.tfvars"
+        }
       }
     }
 
-    stage('Apply') {
+    // ================================================================
+    // TERRAFORM INIT
+    // ================================================================
+    stage('Terraform Init') {
       steps {
-        input message: "Approve Apply?"
-        sh '''
-        cd stacks/app-stack
-        terraform apply tfplan
-        '''
+        sh """
+          chmod +x scripts/init-backend.sh
+          ./scripts/init-backend.sh \
+            '${params.ECOSYSTEM}' \
+            '${params.APP_NAME}' \
+            '${params.ENV}' \
+            '${STACK_DIR}'
+        """
       }
     }
 
+    // ================================================================
+    // TERRAFORM VALIDATE
+    // ================================================================
+    stage('Terraform Validate') {
+      steps {
+        sh """
+          cd ${STACK_DIR}
+          terraform validate
+        """
+      }
+    }
+
+    // ================================================================
+    // DRIFT DETECTION (standalone action)
+    // ================================================================
+    stage('Drift Detection') {
+      when {
+        expression { params.ACTION == 'drift-detect' }
+      }
+      steps {
+        sh """
+          chmod +x scripts/drift-detect.sh
+          ./scripts/drift-detect.sh '${STACK_DIR}'
+        """
+      }
+    }
+
+    // ================================================================
+    // TERRAFORM PLAN
+    // ================================================================
+    stage('Terraform Plan') {
+      when {
+        expression { params.ACTION in ['plan', 'apply'] }
+      }
+      steps {
+        sh """
+          cd ${STACK_DIR}
+          terraform plan \
+            -out=tfplan \
+            -no-color \
+            2>&1 | tee plan-output.txt
+        """
+
+        // Validate the plan (destroy guardrails)
+        sh """
+          chmod +x scripts/validate-plan.sh
+          ./scripts/validate-plan.sh '${params.ENV}' '${STACK_DIR}/plan-output.txt'
+        """
+
+        // Archive plan for audit
+        archiveArtifacts artifacts: "${STACK_DIR}/tfplan", fingerprint: true
+        archiveArtifacts artifacts: "${STACK_DIR}/plan-output.txt", fingerprint: true
+      }
+    }
+
+    // ================================================================
+    // TERRAFORM PLAN (DESTROY)
+    // ================================================================
+    stage('Terraform Plan Destroy') {
+      when {
+        expression { params.ACTION == 'destroy' }
+      }
+      steps {
+        sh """
+          cd ${STACK_DIR}
+          terraform plan \
+            -destroy \
+            -out=tfplan \
+            -no-color \
+            2>&1 | tee plan-output.txt
+        """
+
+        sh """
+          chmod +x scripts/validate-plan.sh
+          FORCE_DESTROY=${params.FORCE_DESTROY} \
+          ./scripts/validate-plan.sh '${params.ENV}' '${STACK_DIR}/plan-output.txt'
+        """
+
+        archiveArtifacts artifacts: "${STACK_DIR}/tfplan", fingerprint: true
+        archiveArtifacts artifacts: "${STACK_DIR}/plan-output.txt", fingerprint: true
+      }
+    }
+
+    // ================================================================
+    // APPROVAL GATE
+    // ================================================================
+    stage('Approval') {
+      when {
+        expression { params.ACTION in ['apply', 'destroy'] }
+      }
+      steps {
+        script {
+          def approvalMessage = ""
+          def submitter = ""
+
+          if (params.ENV == 'prod' && params.ACTION == 'destroy') {
+            approvalMessage = "PRODUCTION DESTROY — Requires VP-level approval"
+            submitter = 'vp-infra-approvers'
+          } else if (params.ENV == 'prod') {
+            approvalMessage = "PRODUCTION APPLY — Review plan output before approving"
+            submitter = 'infra-leads,vp-infra-approvers'
+          } else if (params.ENV == 'stg') {
+            approvalMessage = "STAGING APPLY — Review plan output before approving"
+            submitter = 'infra-leads,dev-leads'
+          } else {
+            approvalMessage = "DEV APPLY — Review plan output"
+          }
+
+          timeout(time: 30, unit: 'MINUTES') {
+            if (submitter) {
+              input message: approvalMessage, submitter: submitter
+            } else {
+              input message: approvalMessage
+            }
+          }
+        }
+      }
+    }
+
+    // ================================================================
+    // TERRAFORM APPLY
+    // ================================================================
+    stage('Terraform Apply') {
+      when {
+        expression { params.ACTION in ['apply', 'destroy'] }
+      }
+      steps {
+        sh """
+          cd ${STACK_DIR}
+          terraform apply \
+            -input=false \
+            -no-color \
+            tfplan \
+            2>&1 | tee apply-output.txt
+        """
+
+        archiveArtifacts artifacts: "${STACK_DIR}/apply-output.txt", fingerprint: true
+      }
+    }
+
+    // ================================================================
+    // POST-APPLY VERIFICATION
+    // ================================================================
+    stage('Verify State') {
+      when {
+        expression { params.ACTION in ['apply', 'destroy'] }
+      }
+      steps {
+        sh """
+          cd ${STACK_DIR}
+          echo "=== Terraform State List ==="
+          terraform state list || true
+          echo ""
+          echo "=== Terraform Output ==="
+          terraform output -json || true
+        """
+      }
+    }
+  }
+
+  post {
+    always {
+      // Clean generated files
+      sh "rm -f ${STACK_DIR}/generated.auto.tfvars ${STACK_DIR}/tfplan || true"
+    }
+    success {
+      echo "Pipeline completed successfully: ${params.ACTION} on ${params.ECOSYSTEM}/${params.APP_NAME}/${params.ENV}"
+    }
+    failure {
+      echo "Pipeline FAILED: ${params.ACTION} on ${params.ECOSYSTEM}/${params.APP_NAME}/${params.ENV}"
+      // Uncomment when mail is configured:
+      // mail to: 'infra-alerts@cib.echonet',
+      //      subject: "FAILED: ${params.ECOSYSTEM}/${params.ENV} ${params.ACTION}",
+      //      body: "Build ${env.BUILD_URL} failed."
+    }
   }
 }
